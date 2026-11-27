@@ -102,6 +102,14 @@ expect("seule la table messages est signalée", rls && rls.level === "must" && /
 res = run(project("rls-tableau", { ...BASE, "package.json": JSON.stringify({ name: "app", private: true, dependencies: { "@supabase/supabase-js": "^2" } }) }));
 expect("Supabase sans migrations : conseil de vérifier le tableau de bord", has(res, /Vérifie la protection/, "advice"));
 
+res = run(project("rls-0-table", { ...BASE, "supabase/migrations/001.sql": "create function hello() returns text as $$ select 'x' $$ language sql;\n" }));
+expect("migrations sans table : pas de faux « tout va bien », conseil de vérifier", has(res, /Vérifie la protection/, "advice") && !res.passes.some((p) => /RLS activée/.test(p)));
+const u16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("create table public.secrets (id int);\n", "utf16le")]);
+const d16 = project("rls-utf16", BASE, { commit: false });
+fs.mkdirSync(path.join(d16, "supabase/migrations"), { recursive: true }); fs.writeFileSync(path.join(d16, "supabase/migrations/001.sql"), u16);
+res = run(d16);
+expect("migration en UTF-16 (PowerShell) bien lue", has(res, /sans protection \(RLS\)/, "must"));
+
 console.log("E-mail personnel dans les commits");
 res = run(project("email", BASE, { email: "francois.test@gmail.com" }));
 expect("signalé", has(res, /e-mail personnelle/));

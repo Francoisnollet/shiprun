@@ -35,8 +35,11 @@ function readText(rel) {
     const st = fs.statSync(full);
     if (!st.isFile() || st.size > MAX_SIZE) return null;
     const buf = fs.readFileSync(full);
+    // Fichiers UTF-16 (ex. « supabase db dump > fichier.sql » sous PowerShell) : on les décode au lieu de les prendre pour du binaire.
+    if (buf[0] === 0xff && buf[1] === 0xfe) return buf.subarray(2).toString("utf16le");
+    if (buf[0] === 0xfe && buf[1] === 0xff) { const b = Buffer.from(buf.subarray(2)); b.swap16(); return b.toString("utf16le"); }
     if (buf.subarray(0, 8000).includes(0)) return null;
-    return buf.toString("utf8");
+    return buf.toString("utf8").replace(/^\uFEFF/, "");
   } catch { return null; }
 }
 function walk(dir, out = [], rel = "") {
@@ -301,8 +304,9 @@ checks.push("rls");
   const migs = files.filter((p) => /(^|\/)supabase\/migrations\/.*\.sql$/i.test(p)).sort();
   const pkg = text("package.json") || "";
   const usesSupabase = /@supabase\//.test(pkg);
+  let created = new Map();
   if (migs.length) {
-    const created = new Map(), secured = new Set();
+    const secured = new Set();
     const name = (raw) => { const n = raw.replace(/"/g, "").toLowerCase(); return n.includes(".") ? n : "public." + n; };
     for (const p of migs) {
       const c = (text(p) || "").replace(/--.*$/gm, "");
@@ -317,10 +321,13 @@ checks.push("rls");
       copy: open.map(([t]) => `alter table ${t} enable row level security;`).join("\n"),
       details: [...open.map(([t, p]) => `${t} — créée dans ${p}`), "shiprun lit tes fichiers de migration, pas ta vraie base : une table créée à la main dans le tableau de bord n'apparaît pas ici."],
     });
-    else passes.push(`RLS activée sur les ${plural(created.size, "table", "tables")} de tes migrations Supabase`);
-  } else if (usesSupabase) add({
+    else if (created.size) passes.push(`RLS activée sur ${created.size > 1 ? `les ${created.size} tables` : "la table"} de tes migrations Supabase`);
+  }
+  if (!created.size && (migs.length || usesSupabase)) add({
     level: "advice", title: "Vérifie la protection (RLS) de tes tables Supabase",
-    why: "Ton projet utilise Supabase, mais shiprun n'a trouvé aucun fichier de migration : tes tables ont sans doute été créées dans le tableau de bord, et il ne peut pas les vérifier.",
+    why: migs.length
+      ? "Tes fichiers de migration Supabase ne créent aucune table : elles ont sans doute été créées dans le tableau de bord, et shiprun ne peut pas les vérifier."
+      : "Ton projet utilise Supabase, mais shiprun n'a trouvé aucun fichier de migration : tes tables ont sans doute été créées dans le tableau de bord, et il ne peut pas les vérifier.",
     action: "Ouvre Supabase → Table Editor et regarde chaque table : si le badge « RLS disabled » apparaît, active la RLS et ajoute des règles d'accès.",
     details: ["Sans RLS, n'importe qui avec ta clé publique peut lire la table."],
   });
