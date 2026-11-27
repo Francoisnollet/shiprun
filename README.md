@@ -36,6 +36,8 @@ shiprun passe ton projet en revue et te dit, pour chaque point, **une seule chos
 - Fichiers système, journaux, `node_modules` commités.
 - Licence ou README absents.
 
+**Projet privé.** Si ton `package.json` contient `"private": true` (c'est le cas par défaut des applis Next.js), shiprun ne te demande ni licence ni adresse e-mail « noreply » : ces deux points ne comptent que pour un dépôt public. Attention, ce réglage empêche seulement la publication sur npm, il ne rend pas ton dépôt GitHub privé.
+
 Le rapport se termine par **la liste complète de ce qui a été vérifié** : une ligne par point, avec ✓ (en ordre), ✗ (à corriger, avec un lien vers l'action) ou « non concerné » (par exemple, pas de configuration MCP dans ce projet). Même quand shiprun ne trouve rien, tu vois exactement ce qu'il a regardé.
 
 ## Ce dont tu as besoin : Node

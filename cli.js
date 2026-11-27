@@ -71,6 +71,10 @@ const textCache = new Map();
 const text = (p) => { if (!textCache.has(p)) textCache.set(p, readText(p)); return textCache.get(p); };
 const scannable = files.filter((p) => !LOCKS.has(base(p)) && !isEnv(p) && !/\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|woff2?|ttf|otf|mp[34]|mov|lockb)$/i.test(p));
 
+let PKG = null; try { PKG = JSON.parse(text("package.json") || "null"); } catch {}
+// "private": true (par défaut avec create-next-app) : appli pas faite pour être publiée ni réutilisée.
+// Ce n'est qu'un indice : le dépôt GitHub peut quand même être public.
+const PRIVATE = !!(PKG && PKG.private);
 const findings = [];   // { level, title, why, action, copy, details: [] }
 // La liste de contrôle : une ligne par vérification, avec son état (ok, à corriger, non concerné),
 // pour que l'utilisateur voie tout ce qui a été regardé, même quand rien n'est trouvé.
@@ -349,14 +353,15 @@ if (isRepo) {
   const mine = (n, e) => (!current && !me) || e.toLowerCase() === current.toLowerCase() || (me && n === me);
   const emails = [...new Set(rows.filter(([n, e]) => mine(n, e)).map(([, e]) => e.trim()))];
   const perso = emails.filter((e) => PERSO.test(e));
-  if (perso.length) add({
+  if (perso.length && !PRIVATE) add({
     level: "advice", title: "Ton adresse e-mail personnelle est visible dans les commits",
     why: "Chaque commit enregistre l'adresse e-mail de son auteur. Sur un dépôt public, n'importe qui peut la lire (et des robots la collectent pour le spam).",
     action: "Pour les prochains commits, utilise ton adresse « noreply » de GitHub : tu la trouves dans GitHub → Settings → Emails, où tu peux aussi cocher « Keep my email addresses private ». Réécrire les anciens commits est possible, mais délicat et pas indispensable.",
     copy: `git config user.email "ID+pseudo@users.noreply.github.com"`,
     details: perso.map((e) => `${mask(e)}${e === current ? " (ta configuration actuelle)" : ""}`),
   });
-  item("Adresse e-mail personnelle dans les commits", perso.length ? "ko" : "ok", perso.length ? "" : emails.length ? "aucune" : "aucun commit");
+  if (perso.length && PRIVATE) item("Adresse e-mail personnelle dans les commits", "na", "projet marqué privé : à revoir si tu rends le dépôt public");
+  else item("Adresse e-mail personnelle dans les commits", perso.length ? "ko" : "ok", perso.length ? "" : emails.length ? "aucune" : "aucun commit");
 } else item("Adresse e-mail personnelle dans les commits", "na", "pas de dépôt git");
 
 // ---------- 8. Ce que npm publierait ----------
@@ -431,7 +436,7 @@ if (isRepo) {
     action: "Ajoute un fichier LICENSE. La licence MIT est la plus simple : tu la crées en un clic sur GitHub (Add file → Create new file → nomme-le LICENSE → « Choose a license template »).",
     details: pkg && pkg.license ? [`Ton package.json indique « ${pkg.license} », mais le fichier LICENSE manque.`] : [],
   });
-  item("Licence", hasLicense ? "ok" : isPrivate ? "na" : "ko", hasLicense ? "présente" : isPrivate ? "projet marqué privé" : "");
+  item("Licence", hasLicense ? "ok" : isPrivate ? "na" : "ko", hasLicense ? "présente" : isPrivate ? "projet marqué privé : à revoir si tu rends le dépôt public" : "");
   if (!top.some((p) => /^readme(\.|$)/.test(p))) add({
     level: "clean", title: "Pas de README",
     why: "C'est la première page que les gens voient sur GitHub : sans elle, ils ne savent pas à quoi sert ton projet ni comment le lancer.",

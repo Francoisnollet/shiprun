@@ -137,6 +137,8 @@ expect("licence et README manquants", has(res, /Pas de licence/) && has(res, /Pa
 
 res = run(project("appli-privee", { "README.md": "x", "package.json": JSON.stringify({ name: "app", private: true }) }));
 expect("appli privée : pas de carte licence", !has(res, /Pas de licence/));
+res = run(project("appli-privee-email", { "README.md": "x", "package.json": JSON.stringify({ name: "app", private: true }) }, { email: "francois.test@gmail.com" }));
+expect("appli privée : pas de carte e-mail, ligne « non concerné »", !has(res, /e-mail personnelle/) && status(res, /e-mail personnelle/) === "na");
 
 console.log("Liste de contrôle");
 res = run(project("liste", { "README.md": "x", ".gitignore": ".env*\n", "package.json": JSON.stringify({ name: "app", private: true }), ".env.local": "X=1\n", "a.js": `const k = "${FAKE.openai}";\n` }));
