@@ -4,7 +4,7 @@
 
 > **In English:** shiprun checks your project before you publish it: exposed `.env` files, API keys written in the code, the Supabase `service_role` key, Supabase tables without RLS, tokens in your MCP config, personal Claude Code settings, real data files, your personal email in commits, and what npm would publish. It opens a plain-language report with one action per issue. Read-only, nothing is sent anywhere. Requires Node 18+. The report and this README are in French for now.
 
-![Exemple de rapport shiprun](docs/apercu.png)
+![Exemple de rapport shiprun : les actions à faire, avec la ligne à copier et la consigne pour Claude Code](docs/apercu.png)
 
 ## Pourquoi
 
@@ -48,6 +48,8 @@ Pour chaque clé trouvée, shiprun indique aussi **le nom de variable à utilise
 **Projet privé.** Si ton `package.json` contient `"private": true` (c'est le cas par défaut des applis Next.js), shiprun ne te demande ni licence ni adresse e-mail « noreply » : ces deux points ne comptent que pour un dépôt public. Attention, ce réglage empêche seulement la publication sur npm, il ne rend pas ton dépôt GitHub privé.
 
 Le rapport se termine par **la liste complète de ce qui a été vérifié** : une ligne par point, avec ✓ (en ordre), ✗ (à corriger, avec un lien vers l'action) ou « non concerné » (par exemple, pas de configuration MCP dans ce projet). Même quand shiprun ne trouve rien, tu vois exactement ce qu'il a regardé.
+
+![La liste de contrôle d'un projet sans problème](docs/liste.png)
 
 ## Ce dont tu as besoin : Node
 
