@@ -1,0 +1,18 @@
+{
+  "name": "shiprun",
+  "version": "0.1.0",
+  "description": "Avant de publier ton projet : ce qui traîne (clés, .env, données, fichiers d'outils IA) et quoi faire, en une commande, 100 % local.",
+  "license": "MIT",
+  "author": "François Nollet",
+  "homepage": "https://github.com/Francoisnollet/shiprun#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Francoisnollet/shiprun.git"
+  },
+  "bugs": { "url": "https://github.com/Francoisnollet/shiprun/issues" },
+  "bin": { "shiprun": "cli.js" },
+  "scripts": { "start": "node cli.js", "test": "node test/run.js" },
+  "engines": { "node": ">=18" },
+  "files": ["cli.js"],
+  "keywords": ["claude-code", "vibe-coding", "security", "secrets", "dotenv", "supabase", "pre-publish"]
+}

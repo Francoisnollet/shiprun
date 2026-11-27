@@ -1,0 +1,4 @@
+node_modules/
+rapport*.html
+.shiprun/
+.DS_Store

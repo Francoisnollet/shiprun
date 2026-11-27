@@ -1,0 +1,507 @@
+#!/usr/bin/env node
+// shiprun : une commande, lancée à la racine de ton projet avant de le publier.
+// Elle repère ce qui traîne (clés, .env, données, fichiers d'outils IA…) et ouvre un rapport dans le navigateur.
+// Lecture seule : shiprun ne modifie, ne supprime et ne committe rien. Tout reste en local. Aucune dépendance (Node 18+).
+const fs = require("fs"), path = require("path"), os = require("os");
+const { execFileSync, spawn } = require("child_process");
+
+const VERSION = (() => { try { return require("./package.json").version; } catch { return "dev"; } })();
+if (process.argv.includes("--version")) { console.log(VERSION); process.exit(0); }
+const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 ? process.argv[i + 1] : d; };
+const ROOT = path.resolve(arg("--path", process.cwd()));
+const MAX_SIZE = 1024 * 1024;
+const SKIP_DIRS = new Set(["node_modules", ".git", ".next", "dist", "build", "out", ".vercel", ".turbo", "coverage", ".cache", ".svelte-kit", ".nuxt", ".output"]);
+const LOCKS = new Set(["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock", "composer.lock", "Cargo.lock", "poetry.lock", "Gemfile.lock"]);
+
+// ---------- Outils ----------
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const mask = (s) => s.slice(0, 4) + "…";
+const norm = (p) => p.split(path.sep).join("/");
+const base = (p) => p.split("/").pop();
+const plural = (n, one, many) => `${n} ${n > 1 ? many : one}`;
+function git(args) {
+  try { return execFileSync("git", ["-C", ROOT, ...args], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }); }
+  catch { return null; }
+}
+const zlist = (s) => (s || "").split("\0").filter(Boolean);
+const isEnv = (p) => /^\.env(\..+)?$/.test(base(p)) && !isEnvExample(p);
+const isEnvExample = (p) => /^\.env\.(example|sample|template|dist|defaults)$/i.test(base(p)) || /^\.env\.[^.]+\.(example|sample|template)$/i.test(base(p));
+const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const PLACEHOLDER = /x{5,}|\.{3}|your|exemple|example|placeholder|changeme|change[-_]me|ta[-_]?cl[eé]|votre|<|\*{4,}|0{8,}|1234567890|abcdef(gh)?\b|dummy|fake|redacted/i;
+
+function readText(rel) {
+  const full = path.join(ROOT, rel);
+  try {
+    const st = fs.statSync(full);
+    if (!st.isFile() || st.size > MAX_SIZE) return null;
+    const buf = fs.readFileSync(full);
+    if (buf.subarray(0, 8000).includes(0)) return null;
+    return buf.toString("utf8");
+  } catch { return null; }
+}
+function walk(dir, out = [], rel = "") {
+  let items = [];
+  try { items = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  for (const it of items) {
+    if (out.length > 20000) break;
+    const r = rel ? rel + "/" + it.name : it.name;
+    if (it.isDirectory()) { if (!SKIP_DIRS.has(it.name)) walk(path.join(dir, it.name), out, r); }
+    else if (it.isFile()) out.push(r);
+  }
+  return out;
+}
+
+// ---------- Inventaire ----------
+const isRepo = (git(["rev-parse", "--is-inside-work-tree"]) || "").trim() === "true";
+let tracked = [], pending = [], ignored = [];
+if (isRepo) {
+  tracked = zlist(git(["ls-files", "-z"]));
+  pending = zlist(git(["ls-files", "-z", "--others", "--exclude-standard"]));
+  ignored = zlist(git(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])).filter((p) => !p.endsWith("/"));
+} else {
+  pending = walk(ROOT);
+}
+// "files" = ce qui est publié ou le sera au prochain « git add . »
+const files = [...new Set([...tracked, ...pending])].filter((p) => fs.existsSync(path.join(ROOT, p)));
+const inFiles = new Set(files);
+const textCache = new Map();
+const text = (p) => { if (!textCache.has(p)) textCache.set(p, readText(p)); return textCache.get(p); };
+const scannable = files.filter((p) => !LOCKS.has(base(p)) && !isEnv(p) && !/\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|woff2?|ttf|otf|mp[34]|mov|lockb)$/i.test(p));
+
+const findings = [];   // { level, title, why, action, copy, details: [] }
+const passes = [];
+const checks = [];
+const add = (f) => findings.push(f);
+const how = (p) => tracked.includes(p) ? "déjà suivi par git" : isRepo ? "sera ajouté au prochain « git add . »" : "présent dans le dossier";
+
+// ---------- Motifs de secrets ----------
+const SECRETS = [
+  { name: "clé Anthropic (Claude)", re: /sk-ant-[A-Za-z0-9_-]{24,}/g, level: "must" },
+  { name: "clé OpenAI", re: /\bsk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{28,}/g, level: "must", digit: true },
+  { name: "clé secrète Stripe", re: /\b[sr]k_live_[A-Za-z0-9]{16,}/g, level: "must" },
+  { name: "clé de test Stripe", re: /\b[sr]k_test_[A-Za-z0-9]{16,}/g, level: "advice" },
+  { name: "clé AWS", re: /\bAKIA[0-9A-Z]{16}\b/g, level: "must" },
+  { name: "jeton GitHub", re: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})/g, level: "must" },
+  { name: "jeton Slack", re: /\bxox[baprs]-[A-Za-z0-9-]{10,}/g, level: "must" },
+  { name: "jeton de bot Telegram", re: /\b\d{8,10}:AA[A-Za-z0-9_-]{30,}/g, level: "must" },
+  { name: "clé Groq", re: /\bgsk_[A-Za-z0-9]{40,}/g, level: "must" },
+  { name: "jeton Hugging Face", re: /\bhf_[A-Za-z0-9]{30,}/g, level: "must" },
+  { name: "clé secrète Supabase", re: /\bsb_secret_[A-Za-z0-9_-]{20,}/g, level: "must" },
+  { name: "clé Google", re: /\bAIza[0-9A-Za-z_-]{35}\b/g, level: "advice", note: "souvent publique par nature (Firebase, Maps) : vérifie qu'elle est limitée à ton domaine dans la console Google" },
+  { name: "clé privée", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----/g, level: "must", whole: true },
+];
+const JWT = /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
+const DBURL = /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss):\/\/([^:\s'"\/@]+):([^@\s'"]+)@([^\s'"\/:?]+)/g;
+const PUBLIC_VAR = /\b(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|REACT_APP|NUXT_PUBLIC|PUBLIC)_[A-Z0-9_]+/g;
+const PUBLIC_BAD = /SERVICE_ROLE|SECRET|PRIVATE|PASSWORD|(?:OPENAI|ANTHROPIC|CLAUDE|MISTRAL|GROQ|GEMINI|RESEND|SENDGRID|TWILIO|ELEVENLABS|REPLICATE|PERPLEXITY|DEEPSEEK|OPENROUTER|TELEGRAM|AIRTABLE|NOTION|N8N)\w*(?:KEY|TOKEN)/;
+const jwtRole = (t) => { try { return JSON.parse(Buffer.from(t.split(".")[1], "base64url").toString("utf8")).role || ""; } catch { return ""; } };
+
+function secretsIn(content) {
+  const out = [];
+  const lines = content.split(/\r?\n/);
+  lines.forEach((line, i) => {
+    const l = line.length > 10000 ? line.slice(0, 10000) : line;
+    for (const s of SECRETS) {
+      for (const m of l.matchAll(s.re)) {
+        const v = m[0];
+        if (!s.whole && PLACEHOLDER.test(v)) continue;
+        if (s.digit && !/\d/.test(v)) continue;
+        out.push({ name: s.name, level: s.level, value: s.whole ? "-----BEGIN…" : mask(v), line: i + 1, note: s.note });
+      }
+    }
+    for (const m of l.matchAll(JWT)) {
+      const role = jwtRole(m[0]);
+      if (role === "service_role") out.push({ name: "clé Supabase service_role", level: "must", value: mask(m[0]), line: i + 1, service: true });
+      else if (role && role !== "anon" && role !== "authenticated") out.push({ name: "jeton JWT", level: "advice", value: mask(m[0]), line: i + 1 });
+    }
+    for (const m of l.matchAll(DBURL)) {
+      const [, , pwd, host] = m;
+      if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0|db|postgres|host\.docker\.internal)$/i.test(host)) continue;
+      if (PLACEHOLDER.test(pwd) || /^(\$|\[|password|pass|pwd|motdepasse|mot_de_passe|secret)/i.test(pwd)) continue;
+      out.push({ name: "mot de passe de base de données", level: "must", value: mask(m[0].split("://")[0] + "://…"), line: i + 1 });
+    }
+  });
+  return out;
+}
+
+// ---------- 1. Fichiers .env ----------
+checks.push("env");
+{
+  const envOnDisk = [...new Set([...files, ...ignored])].filter(isEnv);
+  const exposed = files.filter(isEnv);
+  let history = [];
+  if (isRepo) {
+    const added = (git(["log", "--all", "--format=", "--name-only", "--diff-filter=A"]) || "").split(/\r?\n/).filter(Boolean);
+    history = [...new Set(added.filter(isEnv))].filter((p) => !exposed.includes(p));
+  }
+  if (exposed.length) add({
+    level: "must", title: `${plural(exposed.length, "fichier .env", "fichiers .env")} pas protégé${exposed.length > 1 ? "s" : ""} par .gitignore`,
+    why: "Un fichier .env contient tes clés et mots de passe. S'il part sur GitHub, n'importe qui peut les lire, et des robots scannent les dépôts publics en permanence.",
+    action: tracked.some((p) => isEnv(p))
+      ? "Ajoute ces lignes à ton .gitignore, puis retire le fichier du suivi de git (il reste sur ton ordinateur). Comme il a déjà été commité, régénère aussi les clés qu'il contient."
+      : "Ajoute ces lignes à ton .gitignore avant ton prochain commit.",
+    copy: `.env\n.env.*\n!.env.example` + (tracked.some((p) => isEnv(p)) ? `\n\n# puis dans le terminal :\ngit rm --cached ${tracked.filter(isEnv).map((p) => `"${p}"`).join(" ")}` : ""),
+    details: exposed.map((p) => `${p} — ${how(p)}`),
+  });
+  if (history.length) add({
+    level: "must", title: "Un fichier .env est resté dans l'historique de git",
+    why: "Même supprimé aujourd'hui, un fichier commité une fois reste lisible dans l'historique. Si le dépôt est ou devient public, ses clés sont exposées.",
+    action: "Régénère chaque clé que ce fichier contenait (dans le tableau de bord de chaque service). C'est la seule vraie protection : nettoyer l'historique est possible, mais délicat et pas indispensable une fois les clés changées.",
+    details: history.map((p) => `${p} — présent dans un ancien commit`),
+  });
+  if (envOnDisk.length && !exposed.length && !history.length) passes.push(`${plural(envOnDisk.length, "fichier .env bien ignoré", "fichiers .env bien ignorés")} par git`);
+  else if (!envOnDisk.length && !history.length) passes.push("Aucun fichier .env exposé");
+}
+
+// ---------- 2. Clés écrites dans le code ----------
+checks.push("secrets");
+{
+  const hits = [], publicVars = new Map();
+  for (const p of scannable) {
+    const c = text(p); if (!c) continue;
+    for (const h of secretsIn(c)) hits.push({ ...h, file: p });
+  }
+  for (const p of [...scannable, ...new Set([...files, ...ignored])].filter((p, i, a) => a.indexOf(p) === i)) {
+    const c = text(p); if (!c) continue;
+    for (const m of c.matchAll(PUBLIC_VAR)) if (PUBLIC_BAD.test(m[0]) && !/ANON|PUBLISHABLE/.test(m[0])) {
+      if (!publicVars.has(m[0])) publicVars.set(m[0], new Set());
+      publicVars.get(m[0]).add(p);
+    }
+  }
+  const service = hits.filter((h) => h.service);
+  if (service.length) add({
+    level: "must", title: "La clé Supabase « service_role » est dans ton code",
+    why: "Cette clé contourne toutes les règles de sécurité de ta base : avec elle, on peut lire, modifier et supprimer toutes tes données.",
+    action: "Régénère-la dans Supabase (Project Settings → API), mets la nouvelle dans .env.local, et ne l'utilise que côté serveur, jamais dans une variable NEXT_PUBLIC_.",
+    details: service.map((h) => `${h.file}:${h.line} — ${h.value}`),
+  });
+  const others = hits.filter((h) => !h.service);
+  const must = others.filter((h) => h.level === "must"), soft = others.filter((h) => h.level === "advice");
+  if (must.length) add({
+    level: "must", title: `${plural(must.length, "clé écrite", "clés écrites")} directement dans le code`,
+    why: "Une clé dans le code part avec chaque commit et chaque copie du projet. Quelqu'un qui la trouve peut l'utiliser à tes frais.",
+    action: "Déplace chaque clé dans .env.local et lis-la avec process.env.NOM_DE_LA_CLE. Si le fichier a déjà été commité ou partagé, régénère la clé.",
+    copy: "const cle = process.env.NOM_DE_LA_CLE;",
+    details: must.map((h) => `${h.file}:${h.line} — ${h.name} (${h.value})`),
+  });
+  if (soft.length) add({
+    level: "advice", title: `${plural(soft.length, "jeton à vérifier", "jetons à vérifier")} dans le code`,
+    why: "Ces valeurs ressemblent à des clés, mais elles sont parfois publiques par nature (clé de test, clé Google limitée à ton site).",
+    action: "Vérifie pour chacune qu'elle peut être publique. Dans le doute, déplace-la dans .env.local.",
+    details: soft.map((h) => `${h.file}:${h.line} — ${h.name} (${h.value})${h.note ? " : " + h.note : ""}`),
+  });
+  if (publicVars.size) add({
+    level: "must", title: "Une variable secrète est rendue publique",
+    why: "Tout ce qui commence par NEXT_PUBLIC_ (ou VITE_, EXPO_PUBLIC_…) est envoyé dans le navigateur : n'importe quel visiteur peut le lire.",
+    action: "Retire le préfixe de ces variables et utilise-les seulement côté serveur (route API, Server Action). Si l'application a déjà été mise en ligne avec, régénère les clés.",
+    details: [...publicVars].map(([v, ps]) => `${v} — ${[...ps].slice(0, 3).join(", ")}`),
+  });
+  if (!hits.length && !publicVars.size) passes.push(`Aucune clé trouvée dans ${plural(scannable.length, "fichier", "fichiers")} de code`);
+}
+
+// ---------- 3. Fichiers des outils IA ----------
+checks.push("ia");
+{
+  const local = files.filter((p) => /(^|\/)\.claude\/settings\.local\.json$|(^|\/)\.claude\/.*\.local\.(json|md)$|(^|\/)CLAUDE\.local\.md$/.test(p));
+  const mcp = files.filter((p) => /(^|\/)(\.mcp\.json|\.cursor\/mcp\.json|\.vscode\/mcp\.json|\.windsurf\/mcp\.json|mcp_config\.json)$/.test(p));
+  const tokens = [];
+  for (const p of mcp) {
+    const c = text(p); if (!c) continue;
+    if (secretsIn(c).length) { tokens.push(p); continue; }
+    if (/"[^"]*(token|key|secret|password|authorization|bearer)[^"]*"\s*:\s*"(?!\$\{)(?:Bearer\s+)?[A-Za-z0-9_\-.]{16,}"/i.test(c)) tokens.push(p);
+  }
+  if (tokens.length) add({
+    level: "must", title: "Un jeton est écrit dans la configuration MCP",
+    why: "Le fichier de configuration MCP est souvent partagé avec le projet. Un jeton écrit en clair dedans part avec lui.",
+    action: "Remplace la valeur par une référence à une variable d'environnement, puis régénère le jeton s'il a déjà été commité.",
+    copy: `"env": { "API_TOKEN": "\${API_TOKEN}" }`,
+    details: tokens.map((p) => `${p} — ${how(p)}`),
+  });
+  else if (mcp.length) passes.push("Configuration MCP sans jeton en clair");
+  if (local.length) add({
+    level: "advice", title: "Tes réglages personnels de Claude Code partiraient avec le projet",
+    why: "Les fichiers « .local » de Claude Code sont faits pour rester sur ta machine : ils peuvent contenir tes chemins, tes autorisations et tes habitudes.",
+    action: "Ajoute-les à ton .gitignore" + (local.some((p) => tracked.includes(p)) ? " et retire-les du suivi de git (ils restent sur ton ordinateur)." : "."),
+    copy: ".claude/settings.local.json\nCLAUDE.local.md" + (local.some((p) => tracked.includes(p)) ? `\n\n# puis dans le terminal :\ngit rm --cached ${local.filter((p) => tracked.includes(p)).map((p) => `"${p}"`).join(" ")}` : ""),
+    details: local.map((p) => `${p} — ${how(p)}`),
+  });
+  const rules = files.filter((p) => /(^|\/)(CLAUDE\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules|\.github\/copilot-instructions\.md)$|(^|\/)\.cursor\/rules\//.test(p));
+  const personal = [];
+  for (const p of rules) {
+    const c = text(p); if (!c) continue;
+    const emails = [...new Set((c.match(EMAIL) || []).filter(realEmail))];
+    if (emails.length) personal.push(`${p} — ${plural(emails.length, "adresse e-mail", "adresses e-mail")} (${emails.slice(0, 2).map((e) => mask(e)).join(", ")})`);
+  }
+  if (personal.length) add({
+    level: "advice", title: "Des adresses e-mail dans tes consignes pour l'IA",
+    why: "CLAUDE.md et les fichiers de règles sont publiés avec le projet. On y met vite des infos personnelles ou des noms de clients sans y penser.",
+    action: "Relis ces fichiers comme si un inconnu allait les lire, et retire ce qui ne concerne que toi.",
+    details: personal,
+  });
+  if (rules.length && !personal.length) passes.push(`${plural(rules.length, "fichier de consignes IA relu", "fichiers de consignes IA relus")} (CLAUDE.md…), rien de personnel repéré`);
+}
+
+// ---------- 4. .env.example ----------
+checks.push("example");
+{
+  const examples = files.filter(isEnvExample), bad = [];
+  const entropy = (s) => { const f = {}; for (const ch of s) f[ch] = (f[ch] || 0) + 1; return Object.values(f).reduce((h, n) => h - (n / s.length) * Math.log2(n / s.length), 0); };
+  for (const p of examples) {
+    const c = text(p); if (!c) continue;
+    c.split(/\r?\n/).forEach((line, i) => {
+      const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/); if (!m) return;
+      const v = m[2].trim().replace(/^["']|["']$/g, "");
+      if (!v || PLACEHOLDER.test(v)) return;
+      if (/^eyJ/.test(v) && ["anon", "authenticated"].includes(jwtRole(v))) return;   // clé publique (ex. clé de démo Supabase locale)
+      const looksKey = secretsIn(v).length > 0;
+      const random = v.length >= 20 && !/^https?:\/\//.test(v) && /\d/.test(v) && /[A-Za-z]/.test(v) && entropy(v) > 3.5 && !/\s/.test(v);
+      if (looksKey || random) bad.push(`${p}:${i + 1} — ${m[1]} contient une valeur qui ressemble à une vraie clé (${mask(v)})`);
+    });
+  }
+  if (bad.length) add({
+    level: "must", title: "Ton fichier d'exemple contient de vraies valeurs",
+    why: "Le .env.example est fait pour être publié : il montre quelles variables remplir. S'il a été copié depuis ton .env, il publie tes vraies clés.",
+    action: "Remplace chaque valeur par un texte du type « ta-cle-ici », puis régénère les clés concernées si le fichier a déjà été commité.",
+    copy: "ANTHROPIC_API_KEY=ta-cle-ici",
+    details: bad,
+  });
+  else if (examples.length) passes.push("Fichier .env.example sans vraie valeur");
+}
+
+// ---------- 5. Données réelles ----------
+checks.push("data");
+function realEmail(e) { return !/(example\.(com|org|net)|exemple\.|test\.|localhost|noreply|no-reply|users\.noreply\.github\.com|\.(png|jpe?g|svg|webp|gif)$|^[^@]+@\d+x\.)/i.test(e) && !/^(you|user|name|nom|toi|vous|email|e-mail|contact)@/i.test(e); }
+{
+  const out = [];
+  for (const p of files) {
+    const ext = (p.match(/\.([a-z0-9]+)$/i) || [])[1]; if (!ext) continue;
+    const e = ext.toLowerCase();
+    if (["db", "sqlite", "sqlite3", "dump", "bak", "backup"].includes(e)) { out.push(`${p} — fichier de base de données ou de sauvegarde`); continue; }
+    if (!["sql", "csv", "tsv", "xlsx", "xls"].includes(e)) continue;
+    const c = ["xlsx", "xls"].includes(e) ? null : text(p);
+    const n = c ? new Set((c.match(EMAIL) || []).filter(realEmail)).size : 0;
+    const migration = /(^|\/)(supabase\/migrations|prisma\/migrations|migrations|drizzle)\//.test(p);
+    if (e === "sql" && migration && n <= 5) continue;
+    if (e === "sql" && n <= 5 && !/(dump|backup|export|sauvegarde)/i.test(p)) continue;
+    out.push(`${p}${n > 5 ? ` — ${n} adresses e-mail` : ""}`);
+  }
+  if (out.length) add({
+    level: "advice", title: `${plural(out.length, "fichier de données", "fichiers de données")} dans le projet`,
+    why: "Exports, sauvegardes et fichiers de test contiennent souvent de vraies données : clients, e-mails, téléphones. Les publier pose aussi un problème de RGPD.",
+    action: "Retire ces fichiers du projet (ou remplace-les par de fausses données), et ajoute leur extension à ton .gitignore.",
+    copy: "*.sql\n*.csv\n*.db\n*.sqlite\n*.dump\n*.bak\n!supabase/migrations/*.sql",
+    details: out,
+  });
+  else passes.push("Aucun export ni sauvegarde de données repéré");
+}
+
+// ---------- 6. Supabase sans RLS ----------
+checks.push("rls");
+{
+  const migs = files.filter((p) => /(^|\/)supabase\/migrations\/.*\.sql$/i.test(p)).sort();
+  const pkg = text("package.json") || "";
+  const usesSupabase = /@supabase\//.test(pkg);
+  if (migs.length) {
+    const created = new Map(), secured = new Set();
+    const name = (raw) => { const n = raw.replace(/"/g, "").toLowerCase(); return n.includes(".") ? n : "public." + n; };
+    for (const p of migs) {
+      const c = (text(p) || "").replace(/--.*$/gm, "");
+      for (const m of c.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?((?:"?\w+"?\.)?"?\w+"?)/gi)) if (!created.has(name(m[1]))) created.set(name(m[1]), p);
+      for (const m of c.matchAll(/alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?((?:"?\w+"?\.)?"?\w+"?)\s+enable\s+row\s+level\s+security/gi)) secured.add(name(m[1]));
+    }
+    const open = [...created].filter(([t]) => t.startsWith("public.") && !secured.has(t));
+    if (open.length) add({
+      level: "must", title: `${plural(open.length, "table Supabase", "tables Supabase")} sans protection (RLS)`,
+      why: "Sans RLS, n'importe qui qui a ta clé publique (elle est dans le navigateur, c'est normal) peut lire toute la table. C'est la fuite la plus fréquente sur Supabase.",
+      action: "Active la RLS sur chaque table dans une nouvelle migration, puis ajoute des règles (policies) pour dire qui peut lire et écrire. Vérifie ensuite dans Supabase : Table Editor, le badge « RLS disabled » doit avoir disparu.",
+      copy: open.map(([t]) => `alter table ${t} enable row level security;`).join("\n"),
+      details: [...open.map(([t, p]) => `${t} — créée dans ${p}`), "shiprun lit tes fichiers de migration, pas ta vraie base : une table créée à la main dans le tableau de bord n'apparaît pas ici."],
+    });
+    else passes.push(`RLS activée sur les ${plural(created.size, "table", "tables")} de tes migrations Supabase`);
+  } else if (usesSupabase) add({
+    level: "advice", title: "Vérifie la protection (RLS) de tes tables Supabase",
+    why: "Ton projet utilise Supabase, mais shiprun n'a trouvé aucun fichier de migration : tes tables ont sans doute été créées dans le tableau de bord, et il ne peut pas les vérifier.",
+    action: "Ouvre Supabase → Table Editor et regarde chaque table : si le badge « RLS disabled » apparaît, active la RLS et ajoute des règles d'accès.",
+    details: ["Sans RLS, n'importe qui avec ta clé publique peut lire la table."],
+  });
+}
+
+// ---------- 7. E-mail personnel dans les commits ----------
+const PERSO = /@(gmail|googlemail|hotmail|outlook|live|msn|yahoo|ymail|icloud|me|mac|aol|gmx|proton|protonmail|pm|orange|wanadoo|free|sfr|laposte|neuf|bbox|skynet|proximus|telenet|voo|scarlet|web|t-online|libero|tiscali|yandex|mail|zoho)\.[a-z.]+$/i;
+if (isRepo) {
+  checks.push("emails");
+  // Seulement TES adresses : celles de ta configuration git, ou des commits signés de ton nom.
+  // Les adresses des autres contributeurs ne te concernent pas.
+  const current = (git(["config", "user.email"]) || "").trim();
+  const me = (git(["config", "user.name"]) || "").trim();
+  const rows = (git(["log", "--all", "--format=%an\t%ae%n%cn\t%ce"]) || "").split(/\r?\n/).map((l) => l.split("\t")).filter((x) => x[1]);
+  const mine = (n, e) => (!current && !me) || e.toLowerCase() === current.toLowerCase() || (me && n === me);
+  const emails = [...new Set(rows.filter(([n, e]) => mine(n, e)).map(([, e]) => e.trim()))];
+  const perso = emails.filter((e) => PERSO.test(e));
+  if (perso.length) add({
+    level: "advice", title: "Ton adresse e-mail personnelle est visible dans les commits",
+    why: "Chaque commit enregistre l'adresse e-mail de son auteur. Sur un dépôt public, n'importe qui peut la lire (et des robots la collectent pour le spam).",
+    action: "Pour les prochains commits, utilise ton adresse « noreply » de GitHub : tu la trouves dans GitHub → Settings → Emails, où tu peux aussi cocher « Keep my email addresses private ». Réécrire les anciens commits est possible, mais délicat et pas indispensable.",
+    copy: `git config user.email "ID+pseudo@users.noreply.github.com"`,
+    details: perso.map((e) => `${mask(e)}${e === current ? " (ta configuration actuelle)" : ""}`),
+  });
+  else if (emails.length) passes.push("Aucune adresse e-mail personnelle dans les commits");
+}
+
+// ---------- 8. Ce que npm publierait ----------
+{
+  let pkg = null; try { pkg = JSON.parse(text("package.json") || "null"); } catch {}
+  if (pkg && !pkg.private && pkg.name && pkg.version) {
+    checks.push("npm");
+    let list = null;
+    try {
+      const cmd = "npm pack --dry-run --json --ignore-scripts";
+      const out = process.platform === "win32"
+        ? execFileSync("cmd", ["/d", "/s", "/c", cmd], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 60000, maxBuffer: 64 * 1024 * 1024 })
+        : execFileSync("npm", cmd.split(" ").slice(1), { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 60000, maxBuffer: 64 * 1024 * 1024 });
+      const j = JSON.parse(out.slice(out.indexOf("[")));
+      list = (j[0] && j[0].files || []).map((f) => f.path);
+    } catch {}
+    if (list) {
+      const SENS = /(^|\/)(\.env(\.[^/]+)?|\.claude\/.*|\.cursor\/.*|\.mcp\.json|CLAUDE(\.local)?\.md|AGENTS\.md|\.vscode\/.*|\.idea\/.*|\.DS_Store|.*\.log|.*\.(pem|key|p12|sql|csv|db|sqlite|dump|bak)|test\/.*|tests\/.*|__tests__\/.*|coverage\/.*|docs\/.*\.(png|jpe?g|gif|mp4))$/i;
+      const bad = list.filter((p) => SENS.test(p) && !isEnvExample(p));
+      const noFiles = !pkg.files && !fs.existsSync(path.join(ROOT, ".npmignore"));
+      if (bad.length) add({
+        level: "advice", title: `npm publierait ${plural(bad.length, "fichier inutile ou sensible", "fichiers inutiles ou sensibles")}`,
+        why: "npm publie par défaut presque tout le dossier. Une fois sur npm, une version ne peut plus être corrigée : elle reste téléchargeable telle quelle.",
+        action: "Liste dans package.json, avec le champ « files », seulement ce qui doit être publié. Vérifie ensuite avec npm pack --dry-run.",
+        copy: `"files": [${list.filter((p) => !SENS.test(p) && !/^(README|LICEN[CS]E|package\.json)/i.test(p)).slice(0, 4).map((p) => `"${p.split("/")[0]}"`).filter((v, i, a) => a.indexOf(v) === i).join(", ") || '"cli.js"'}]`,
+        details: [...bad.slice(0, 30), ...(noFiles ? ["Ton package.json n'a pas de champ « files » et il n'y a pas de .npmignore."] : [])],
+      });
+      else passes.push(`npm publierait ${plural(list.length, "fichier", "fichiers")}, rien de sensible`);
+    }
+  }
+}
+
+// ---------- 9. Petits nettoyages ----------
+checks.push("clean");
+{
+  const HOME = /(?:\/Users\/|\/home\/|[A-Za-z]:\\{1,2}Users\\{1,2})([A-Za-z0-9._-]+)/g;
+  const GENERIC = /^(runner|user|username|users|you|votre|ton|nom|name|me|moi|example|exemple|shared|public|default|admin|node|ubuntu|vscode|app|dev|x|xxx|toi|prenom|john|jane|foo)$/i;
+  const homes = [];
+  for (const p of scannable) {
+    const c = text(p); if (!c) continue;
+    const who = new Set();
+    for (const m of c.matchAll(HOME)) if (!GENERIC.test(m[1]) && !/nom|name|toi|user|pseudo/i.test(m[1]) && !m[1].startsWith("$") && !/[<{]/.test(m[1])) who.add(m[1]);
+    if (who.size) homes.push(`${p} — chemin vers le dossier de « ${[...who][0]} »`);
+  }
+  if (homes.length) add({
+    level: "clean", title: "Des chemins de ton ordinateur sont écrits dans le code",
+    why: "Un chemin comme /Users/ton-nom/… révèle ton nom, et il ne marchera pas chez les autres.",
+    action: "Remplace ces chemins par des chemins relatifs au projet, ou par une variable d'environnement.",
+    copy: `path.join(__dirname, "dossier")`,
+    details: homes.slice(0, 20),
+  });
+  const junk = files.filter((p) => /(^|\/)(\.DS_Store|Thumbs\.db|desktop\.ini|npm-debug\.log.*|yarn-error\.log|.*\.log|.*\.swp|.*~)$/.test(p) || /(^|\/)(node_modules|\.idea|\.next)\//.test(p));
+  const vscode = files.filter((p) => /(^|\/)\.vscode\//.test(p) && !/\/(extensions|launch|tasks)\.json$/.test(p));
+  if (junk.length || vscode.length) {
+    const pats = [...new Set(junk.map((p) => /node_modules\//.test(p) ? "node_modules/" : /\.idea\//.test(p) ? ".idea/" : /\.next\//.test(p) ? ".next/" : /\.log$/.test(p) ? "*.log" : base(p)))];
+    add({
+      level: "clean", title: `${plural(junk.length + vscode.length, "fichier inutile", "fichiers inutiles")} dans le projet`,
+      why: "Fichiers système, journaux et dossiers générés alourdissent le projet, et les journaux contiennent parfois des données ou des clés.",
+      action: "Ajoute-les à ton .gitignore" + (junk.some((p) => tracked.includes(p)) ? ", puis retire-les du suivi de git avec git rm -r --cached (ils restent sur ton ordinateur)." : "."),
+      copy: [...pats, ...(vscode.length ? [".vscode/settings.json"] : [])].join("\n"),
+      details: [...junk.slice(0, 15).map((p) => `${p} — ${how(p)}`), ...vscode.slice(0, 5).map((p) => `${p} — tes réglages d'éditeur, à garder pour toi si ce sont des préférences personnelles`)],
+    });
+  }
+  const top = files.filter((p) => !p.includes("/")).map((p) => p.toLowerCase());
+  let pkg = null; try { pkg = JSON.parse(text("package.json") || "null"); } catch {}
+  const hasLicense = top.some((p) => /^(licen[cs]e|copying)(\.|$)/.test(p));
+  if (!hasLicense) add({
+    level: "clean", title: "Pas de licence",
+    why: "Sans licence, ton code est publié mais personne n'a légalement le droit de le réutiliser. Si tu veux qu'on puisse s'en servir, il en faut une.",
+    action: "Ajoute un fichier LICENSE. La licence MIT est la plus simple : tu la crées en un clic sur GitHub (Add file → Create new file → nomme-le LICENSE → « Choose a license template »).",
+    details: pkg && pkg.license ? [`Ton package.json indique « ${pkg.license} », mais le fichier LICENSE manque.`] : [],
+  });
+  if (!top.some((p) => /^readme(\.|$)/.test(p))) add({
+    level: "clean", title: "Pas de README",
+    why: "C'est la première page que les gens voient sur GitHub : sans elle, ils ne savent pas à quoi sert ton projet ni comment le lancer.",
+    action: "Demande à Claude : « écris un README court : à quoi sert le projet, comment l'installer et le lancer ».",
+  });
+  if (hasLicense && top.some((p) => /^readme(\.|$)/.test(p))) passes.push("README et licence présents");
+  if (!homes.length && !junk.length && !vscode.length) passes.push("Aucun fichier système, journal ou chemin personnel repéré");
+  const conf = files.filter((p) => /^(next|vite)\.config\.(js|mjs|cjs|ts|mts)$/.test(p));
+  for (const p of conf) {
+    const c = text(p) || "";
+    if (/productionBrowserSourceMaps\s*:\s*true/.test(c) || (/^vite/.test(p) && /sourcemap\s*:\s*true/.test(c))) add({
+      level: "advice", title: "Ton code source est visible dans le navigateur",
+      why: "Les « source maps » activées en production permettent à n'importe quel visiteur de lire tout ton code d'origine, commentaires compris.",
+      action: "Désactive-les dans ta configuration, sauf si tu en as vraiment besoin pour déboguer.",
+      copy: /^next/.test(p) ? "productionBrowserSourceMaps: false" : "build: { sourcemap: false }",
+      details: [p],
+    });
+  }
+}
+
+// ---------- Rapport ----------
+const LEVELS = [["must", "À faire avant de publier"], ["advice", "Conseillé"], ["clean", "Petits nettoyages"]];
+const counts = Object.fromEntries(LEVELS.map(([k]) => [k, findings.filter((f) => f.level === k).length]));
+const total = findings.length;
+const CSS = `
+:root{color-scheme:dark;--marine:#0B2E4A;--deep:#082238;--sable:#FFE3A6;--ciel:#5E9BA6;--rouge:#E0262B;--vert:#9BD3A0;--muted:#A9C1D1;
+--sans:"Space Grotesk",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:"Space Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+body{margin:0;background:var(--marine);color:#fff;font:16px/1.55 var(--sans)}
+main{max-width:760px;margin:0 auto;padding:36px 20px 72px}
+.logo{font:700 30px var(--sans);letter-spacing:-.5px;margin:0 0 6px}.pill{display:inline-block;margin-left:2px;padding:0 12px;background:var(--rouge);border-radius:999px}
+.sub{color:var(--muted);margin:0 0 28px}
+section{background:var(--deep);border:2px solid var(--deep);border-radius:12px;padding:22px 24px;margin:22px 0;box-shadow:8px 8px 0 var(--ciel)}
+section.must{box-shadow:8px 8px 0 var(--rouge)}section.clean{box-shadow:8px 8px 0 var(--muted)}
+h2{margin:34px 0 0;font:700 12px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--sable)}
+h3{margin:0 0 8px;font-size:20px;line-height:1.3}
+.big{font-size:52px;font-weight:700;line-height:1.1;color:var(--sable)}.big small{display:block;font-size:16px;font-weight:400;color:var(--muted);margin-top:4px}
+.levels{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}.levels span{font:700 13px var(--mono);border:2px solid var(--ciel);border-radius:999px;padding:4px 12px}
+.levels .m{border-color:var(--rouge)}
+ul{padding-left:20px}li{margin:7px 0}em{color:var(--muted);font-style:normal}
+code,pre{font-family:var(--mono);font-size:.9em}code{background:var(--marine);padding:1px 6px;border-radius:4px}
+.tip{background:var(--ciel);color:#fff;border-radius:8px;padding:12px 14px;margin:14px 0 0}
+.copy{position:relative;margin:10px 0 0}.copy pre{background:var(--marine);border-radius:6px;padding:12px 14px;margin:0;white-space:pre-wrap;word-break:break-all}
+.copy button{position:absolute;top:6px;right:6px;font:700 11px var(--mono);letter-spacing:.04em;background:var(--sable);color:var(--marine);border:0;border-radius:999px;padding:4px 10px;cursor:pointer}
+.ok li{list-style:none;margin-left:-20px}.ok li::before{content:"✓ ";color:var(--vert);font-weight:700}
+details{margin:14px 0 0}summary{cursor:pointer;color:var(--ciel);font:700 13px var(--mono);letter-spacing:.04em}summary::marker{color:var(--ciel)}details[open] summary{margin-bottom:6px}
+details li{font-family:var(--mono);font-size:13px;word-break:break-all}
+footer{color:var(--muted);font-size:13px;margin-top:34px;line-height:1.6}footer a{color:var(--sable)}
+`;
+const COPY_JS = `document.querySelectorAll(".copy button").forEach(function(b){b.onclick=function(){var t=b.previousElementSibling.textContent;function done(){b.textContent="COPIÉ ✓";setTimeout(function(){b.textContent="COPIER"},1500)}if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(done,fb)}else fb();function fb(){var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();try{document.execCommand("copy");done()}catch(e){}a.remove()}}})`;
+const card = (f) => `<section class="${f.level}"><h3>${esc(f.title)}</h3><p>${esc(f.why)}</p><div class="tip">${esc(f.action)}</div>${f.copy ? `<div class="copy"><pre>${esc(f.copy)}</pre><button type="button">COPIER</button></div>` : ""}${f.details && f.details.length ? `<details><summary>Voir le détail</summary><ul>${f.details.map((d) => `<li>${esc(d)}</li>`).join("")}</ul></details>` : ""}</section>`;
+const headline = total
+  ? `<div class="big">${total}<small>${total > 1 ? "actions pour un projet plus sûr" : "action pour un projet plus sûr"}</small></div><div class="levels">${LEVELS.filter(([k]) => counts[k]).map(([k, l]) => `<span class="${k === "must" ? "m" : ""}">${counts[k]} · ${l.toLowerCase()}</span>`).join("")}</div>`
+  : `<div class="big">0<small>action proposée : rien trouvé parmi les ${checks.length} contrôles</small></div>`;
+const html = `<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>shiprun · ${esc(path.basename(ROOT))}</title><style>${CSS}</style>
+<main><h1 class="logo">ship<span class="pill">run</span></h1>
+<p class="sub">Projet <b>${esc(path.basename(ROOT))}</b> · ${checks.length} contrôles · ${plural(files.length, "fichier vérifié", "fichiers vérifiés")}. Tout est resté sur ton ordinateur, et rien n'a été modifié.${isRepo ? "" : " Ce dossier n'est pas un dépôt git : les contrôles liés à git ont été sautés."}</p>
+<section>${headline}</section>
+${LEVELS.map(([k, l]) => counts[k] ? `<h2>${l}</h2>${findings.filter((f) => f.level === k).map(card).join("\n")}` : "").join("\n")}
+${passes.length ? `<h2>Ce qui va déjà bien</h2><section class="ok"><ul>${passes.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></section>` : ""}
+<h2>Ce que shiprun ne vérifie pas</h2><section><ul>
+<li><b>Les failles connues de tes dépendances</b> : lance <code>npm audit</code>.</li>
+<li><b>Les paquets proposés par l'IA</b> : avant d'installer un paquet que tu ne connais pas, regarde sur npmjs.com qu'il existe depuis longtemps et qu'il est téléchargé.</li>
+<li><b>Les règles réelles de ta base de données</b> : shiprun lit tes fichiers, pas ta base Supabase.</li>
+<li><b>Les routes d'API sans protection</b> : une route qui appelle Claude ou OpenAI sans vérifier qui est connecté peut être utilisée par n'importe qui, à tes frais. Mets aussi une limite de dépense chez chaque fournisseur.</li>
+<li><b>La logique de ton application</b> : qui a le droit de voir quoi.</li>
+</ul><p class="tip">shiprun repère les oublis les plus courants. Il ne remplace pas un audit de sécurité.</p></section>
+<footer>shiprun v${VERSION} · Les clés trouvées sont masquées dans ce rapport (seuls les premiers caractères apparaissent). Il montre des noms de fichiers : relis-le avant d'en partager une capture.<br>Ça t'a servi ? Une étoile sur GitHub aide à faire connaître shiprun : <a href="https://github.com/Francoisnollet/shiprun" target="_blank" rel="noopener">github.com/Francoisnollet/shiprun</a></footer></main><script>${COPY_JS}</script></html>`;
+
+const out = arg("--out", path.join(process.env.SHIPRUN_HOME || path.join(os.homedir(), ".shiprun"), "rapport.html"));
+fs.mkdirSync(path.dirname(out), { recursive: true });
+fs.writeFileSync(out, html);
+const jsonOut = arg("--json", null);
+if (jsonOut) fs.writeFileSync(jsonOut, JSON.stringify({ checks, findings, passes, files: files.length, isRepo }, null, 2));
+
+console.log(`\nshiprun v${VERSION} · ${path.basename(ROOT)} · ${checks.length} contrôles, ${plural(files.length, "fichier", "fichiers")}`);
+if (!total) console.log("Rien trouvé parmi les contrôles. (Ça ne remplace pas un audit de sécurité.)");
+else {
+  console.log(`${total} ${total > 1 ? "actions" : "action"} pour un projet plus sûr :`);
+  for (const [k, l] of LEVELS) if (counts[k]) console.log(`  ${k === "must" ? "●" : "○"} ${counts[k]} · ${l.toLowerCase()}`);
+}
+console.log(`Rapport : ${out}\n`);
+if (!process.argv.includes("--no-open")) {
+  const [cmd, args] = process.platform === "darwin" ? ["open", [out]]
+    : process.platform === "win32" ? ["cmd", ["/c", "start", "", out]] : ["xdg-open", [out]];
+  try { spawn(cmd, args, { detached: true, stdio: "ignore" }).unref(); } catch {}
+}
