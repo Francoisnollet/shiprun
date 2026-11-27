@@ -37,6 +37,8 @@ function run(dir) {
 }
 function expect(label, cond) { n++; if (!cond) { fails++; console.log("  ✗ " + label); } else console.log("  ✓ " + label); }
 const has = (res, re, level) => res.findings.some((f) => re.test(f.title) && (!level || f.level === level));
+const ok = (res, re) => res.checklist.some((c) => re.test(c.label) && c.status === "ok");
+const status = (res, re) => (res.checklist.find((c) => re.test(c.label)) || {}).status;
 const noLeak = (res) => !Object.values(FAKE).some((k) => res.html.includes(k));
 
 const BASE = { "README.md": "# Projet\n", "LICENSE": "MIT\n", ".gitignore": ".env*\n!.env.example\n" };
@@ -44,7 +46,8 @@ const BASE = { "README.md": "# Projet\n", "LICENSE": "MIT\n", ".gitignore": ".en
 console.log("Projet propre");
 let res = run(project("propre", { ...BASE, "index.js": "const k = process.env.ANTHROPIC_API_KEY;\nconst a = '" + FAKE.anon + "';\n", ".env.local": "ANTHROPIC_API_KEY=" + FAKE.anthropic + "\n", ".env.example": "ANTHROPIC_API_KEY=ta-cle-ici\n" }));
 expect("aucune action proposée", res.findings.length === 0);
-expect("le .env ignoré est salué", res.passes.some((p) => /\.env bien ignoré/.test(p)));
+expect("le .env ignoré est salué", ok(res, /\.env protégés/));
+expect("chaque vérification a sa ligne (19)", res.checklist.length === 19);
 expect("la clé anon (publique) n'est pas signalée", !has(res, /clé/));
 if (res.findings.length) console.log(res.findings.map((f) => "    → " + f.title).join("\n"));
 
@@ -81,7 +84,7 @@ expect("e-mail dans CLAUDE.md signalé", has(res, /consignes pour l'IA/));
 
 console.log("MCP propre");
 res = run(project("mcp-ok", { ...BASE, ".mcp.json": JSON.stringify({ mcpServers: { n8n: { command: "npx", env: { N8N_API_KEY: "${N8N_API_KEY}" } } } }) }));
-expect("rien signalé", !has(res, /MCP/) && res.passes.some((p) => /MCP sans jeton/.test(p)));
+expect("rien signalé", !has(res, /MCP/) && ok(res, /configuration MCP/));
 
 console.log(".env.example avec de vraies valeurs");
 res = run(project("example", { ...BASE, ".env.example": "ANTHROPIC_API_KEY=" + FAKE.anthropic + "\nSESSION_SECRET=" + r(32) + "\nNEXT_PUBLIC_SITE_URL=https://exemple.be\nPORT=3000\n" }));
@@ -103,7 +106,7 @@ res = run(project("rls-tableau", { ...BASE, "package.json": JSON.stringify({ nam
 expect("Supabase sans migrations : conseil de vérifier le tableau de bord", has(res, /Vérifie la protection/, "advice"));
 
 res = run(project("rls-0-table", { ...BASE, "supabase/migrations/001.sql": "create function hello() returns text as $$ select 'x' $$ language sql;\n" }));
-expect("migrations sans table : pas de faux « tout va bien », conseil de vérifier", has(res, /Vérifie la protection/, "advice") && !res.passes.some((p) => /RLS activée/.test(p)));
+expect("migrations sans table : pas de faux « tout va bien », conseil de vérifier", has(res, /Vérifie la protection/, "advice") && !ok(res, /RLS/));
 const u16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("create table public.secrets (id int);\n", "utf16le")]);
 const d16 = project("rls-utf16", BASE, { commit: false });
 fs.mkdirSync(path.join(d16, "supabase/migrations"), { recursive: true }); fs.writeFileSync(path.join(d16, "supabase/migrations/001.sql"), u16);
@@ -134,6 +137,13 @@ expect("licence et README manquants", has(res, /Pas de licence/) && has(res, /Pa
 
 res = run(project("appli-privee", { "README.md": "x", "package.json": JSON.stringify({ name: "app", private: true }) }));
 expect("appli privée : pas de carte licence", !has(res, /Pas de licence/));
+
+console.log("Liste de contrôle");
+res = run(project("liste", { "README.md": "x", ".gitignore": ".env*\n", "package.json": JSON.stringify({ name: "app", private: true }), ".env.local": "X=1\n", "a.js": `const k = "${FAKE.openai}";\n` }));
+expect("clé trouvée : ligne « à corriger » reliée à sa carte", (() => { const c = res.checklist.find((x) => /Clés et mots de passe/.test(x.label)); return c && c.status === "ko" && res.findings.some((f) => f.id === c.ref && /directement dans le code/.test(f.title)); })());
+expect("pas de MCP : « non concerné »", status(res, /configuration MCP/) === "na");
+expect("appli privée : licence « non concernée »", status(res, /^Licence/) === "na");
+expect("les lignes sont dans le rapport", /Tout ce que shiprun a vérifié/.test(res.html) && /Variables secrètes rendues publiques/.test(res.html));
 
 console.log("Source maps en production");
 res = run(project("sourcemaps", { ...BASE, "next.config.mjs": "export default { productionBrowserSourceMaps: true };\n" }));
