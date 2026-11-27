@@ -399,7 +399,7 @@ if (isRepo) {
     manual: "C'est une commande à taper toi-même, avec ton adresse noreply trouvée sur GitHub.",
     details: perso.map((e) => `${mask(e)}${e === current ? " (ta configuration actuelle)" : ""}`),
   });
-  if (perso.length && PRIVATE) item("Adresse e-mail personnelle dans les commits", "na", "projet marqué privé : à revoir si tu rends le dépôt public");
+  if (perso.length && PRIVATE) item("Adresse e-mail personnelle dans les commits", "na", "projet marqué privé (à revoir si tu rends le dépôt public)");
   else item("Adresse e-mail personnelle dans les commits", perso.length ? "ko" : "ok", perso.length ? "" : emails.length ? "aucune" : "aucun commit");
 } else item("Adresse e-mail personnelle dans les commits", "na", "pas de dépôt git");
 
@@ -479,7 +479,7 @@ if (isRepo) {
     details: pkg && pkg.license ? [`Ton package.json indique « ${pkg.license} », mais le fichier LICENSE manque.`] : [],
     prompt: `Ajoute un fichier LICENSE avec la licence MIT, à mon nom, pour l'année en cours. ${ASK_END}`,
   });
-  item("Licence", hasLicense ? "ok" : isPrivate ? "na" : "ko", hasLicense ? "présente" : isPrivate ? "projet marqué privé : à revoir si tu rends le dépôt public" : "");
+  item("Licence", hasLicense ? "ok" : isPrivate ? "na" : "ko", hasLicense ? "présente" : isPrivate ? "projet marqué privé (à revoir si tu rends le dépôt public)" : "");
   if (!top.some((p) => /^readme(\.|$)/.test(p))) add({
     level: "clean", title: "Pas de README",
     why: "C'est la première page que les gens voient sur GitHub : sans elle, ils ne savent pas à quoi sert ton projet ni comment le lancer.",
