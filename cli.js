@@ -419,9 +419,11 @@ checks.push("clean");
   const top = files.filter((p) => !p.includes("/")).map((p) => p.toLowerCase());
   let pkg = null; try { pkg = JSON.parse(text("package.json") || "null"); } catch {}
   const hasLicense = top.some((p) => /^(licen[cs]e|copying)(\.|$)/.test(p));
-  if (!hasLicense) add({
+  // Une appli marquée "private": true (par défaut avec create-next-app) n'est pas faite pour être réutilisée : pas besoin de licence.
+  const isPrivate = !!(pkg && pkg.private);
+  if (!hasLicense && !isPrivate) add({
     level: "clean", title: "Pas de licence",
-    why: "Sans licence, ton code est publié mais personne n'a légalement le droit de le réutiliser. Si tu veux qu'on puisse s'en servir, il en faut une.",
+    why: "Si ton dépôt est public : sans licence, ton code est visible, mais personne n'a légalement le droit de le réutiliser. Si tu veux qu'on puisse s'en servir, il en faut une. Si le projet reste privé, ignore ce point (ou ajoute \"private\": true dans package.json).",
     action: "Ajoute un fichier LICENSE. La licence MIT est la plus simple : tu la crées en un clic sur GitHub (Add file → Create new file → nomme-le LICENSE → « Choose a license template »).",
     details: pkg && pkg.license ? [`Ton package.json indique « ${pkg.license} », mais le fichier LICENSE manque.`] : [],
   });
@@ -430,7 +432,7 @@ checks.push("clean");
     why: "C'est la première page que les gens voient sur GitHub : sans elle, ils ne savent pas à quoi sert ton projet ni comment le lancer.",
     action: "Demande à Claude : « écris un README court : à quoi sert le projet, comment l'installer et le lancer ».",
   });
-  if (hasLicense && top.some((p) => /^readme(\.|$)/.test(p))) passes.push("README et licence présents");
+  if ((hasLicense || isPrivate) && top.some((p) => /^readme(\.|$)/.test(p))) passes.push(hasLicense ? "README et licence présents" : "README présent (pas de licence nécessaire : projet marqué privé)");
   if (!homes.length && !junk.length && !vscode.length) passes.push("Aucun fichier système, journal ou chemin personnel repéré");
   const conf = files.filter((p) => /^(next|vite)\.config\.(js|mjs|cjs|ts|mts)$/.test(p));
   for (const p of conf) {

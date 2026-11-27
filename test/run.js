@@ -132,6 +132,9 @@ expect("chemin personnel (pas /home/user)", res.findings.some((f) => /chemins de
 expect("fichiers inutiles", has(res, /fichiers? inutiles?/, "clean"));
 expect("licence et README manquants", has(res, /Pas de licence/) && has(res, /Pas de README/));
 
+res = run(project("appli-privee", { "README.md": "x", "package.json": JSON.stringify({ name: "app", private: true }) }));
+expect("appli privée : pas de carte licence", !has(res, /Pas de licence/));
+
 console.log("Source maps en production");
 res = run(project("sourcemaps", { ...BASE, "next.config.mjs": "export default { productionBrowserSourceMaps: true };\n" }));
 expect("signalées", has(res, /code source est visible/, "advice"));
