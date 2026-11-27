@@ -68,6 +68,8 @@ expect("service_role signalée à part", has(res, /service_role/, "must"));
 const cles = res.findings.find((f) => /écrites? directement/.test(f.title));
 expect("4 clés trouvées (Anthropic, GitHub, Telegram, base de données)", cles && cles.details.length === 4);
 expect("le texte d'exemple xxxx n'est pas pris pour une clé", cles && !cles.details.some((d) => /demo\.js/.test(d)));
+expect("conseil adapté : bon nom de variable et endroit où régénérer", cles && /process\.env\.ANTHROPIC_API_KEY/.test(cles.prompt) && /process\.env\.TELEGRAM_BOT_TOKEN/.test(cles.prompt) && cles.details.some((d) => /console\.anthropic\.com/.test(d)) && /ANTHROPIC_API_KEY=/.test(cles.copy));
+expect("consigne Claude : régénérer d'abord, ne pas ouvrir les .env", cles && /Régénère/.test(cles.before) && /\.env\*/.test(cles.prompt));
 expect("aucune clé complète dans le rapport", noLeak(res));
 
 console.log("Variable secrète rendue publique");
@@ -159,6 +161,12 @@ expect("le .env est signalé", has(res, /\.env pas protégé/));
 console.log("Fichier pas encore commité");
 res = run(project("pas-commite", { ...BASE, "lib/k.js": `const a = "${FAKE.openai}";\n` }, { commit: false }));
 expect("repéré avant le premier commit", has(res, /directement dans le code/));
+
+console.log("Chaque problème a sa consigne pour Claude Code");
+const all = fs.readdirSync(TMP).filter((f) => f.endsWith(".json")).flatMap((f) => JSON.parse(fs.readFileSync(path.join(TMP, f), "utf8")).findings);
+expect(`${all.length} cartes : toutes ont une consigne ou une explication`, all.length > 20 && all.every((f) => f.prompt || f.manual));
+const leaks = fs.readdirSync(TMP).filter((f) => f.endsWith(".json")).filter((f) => { const j = fs.readFileSync(path.join(TMP, f), "utf8"); return Object.values(FAKE).some((k) => j.includes(k)); });
+expect("aucune consigne ne contient de clé", leaks.length === 0);
 
 fs.rmSync(TMP, { recursive: true, force: true });
 console.log(`\n${n - fails}/${n} vérifications réussies`);

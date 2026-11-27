@@ -12,6 +12,15 @@ On entend souvent que « les vibe-codeurs laissent traîner plein de choses ». 
 
 shiprun passe ton projet en revue et te dit, pour chaque point, **une seule chose à faire** pour gagner en sécurité, avec la ligne à copier.
 
+Chaque carte propose aussi **une consigne prête à coller dans Claude Code**, pour qu'il fasse la correction à ta place. Ces consignes sont pensées pour ne pas exposer tes secrets :
+
+- elles ne contiennent **jamais de clé**, seulement des noms de fichiers, de lignes et de variables ;
+- elles demandent à Claude de **ne pas ouvrir tes fichiers `.env`** : c'est toi qui y mets les nouvelles valeurs ;
+- pour une clé écrite dans le code, shiprun te demande de **la régénérer d'abord** : l'ancienne ne vaut alors plus rien, même si Claude la voit en ouvrant le fichier ;
+- quand Claude ne peut pas agir (régénérer une clé dans un service), la carte le dit.
+
+Pour chaque clé trouvée, shiprun indique aussi **le nom de variable à utiliser** (`ANTHROPIC_API_KEY`…) et **l'endroit où la régénérer** (console.anthropic.com → Settings → API Keys…).
+
 ## Ce qu'il vérifie
 
 **À faire avant de publier**
